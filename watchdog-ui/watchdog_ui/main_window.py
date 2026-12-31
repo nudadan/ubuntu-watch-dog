@@ -1090,7 +1090,12 @@ class WatchDogWindow(Adw.ApplicationWindow):
         self._dd_gemini_model.set_use_markup(False)
         self._dd_gemini_model.set_title("Model Gemini AI")
         self._dd_gemini_model.set_subtitle("Flash direkomendasikan untuk respons cepat & hemat kuota")
-        self._gemini_models = ["gemini-3.8-flash", "gemini-2.5-flash", "gemini-4-carbon"]
+        self._gemini_models = [
+            "gemini-3.8-flash",
+            "gemini-3.6-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-4-carbon",
+        ]
         self._dd_gemini_model.set_model(Gtk.StringList.new(self._gemini_models))
         ai_grp.add(self._dd_gemini_model)
 

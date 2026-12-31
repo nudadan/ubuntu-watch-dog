@@ -84,31 +84,41 @@ impl AiAnalyst {
             }
         }
 
-        let result = if enable_remote_ai && !api_key.trim().is_empty() {
+        let (result, should_cache) = if enable_remote_ai && !api_key.trim().is_empty() {
             match call_gemini_interactions(ev, api_key.trim(), model) {
-                Ok(ai) => ai,
+                Ok(ai) => (ai, true),
                 Err(e) => {
                     warn!("Gemini AI analysis failed (falling back to local analyst): {e}");
-                    let mut local = local_heuristic_analysis(ev);
+                    let mut local = local_heuristic_analysis(ev, true);
+                    let short_err = e
+                        .to_string()
+                        .lines()
+                        .last()
+                        .unwrap_or("timeout/network error")
+                        .trim()
+                        .to_string();
                     local.explanation = format!(
-                        "{} (Catatan: Gemini API tidak terjangkau saat ini, menggunakan analis lokal.)",
+                        "{} (Fallback lokal — Gemini API gagal: {short_err})",
                         local.explanation
                     );
-                    local
+                    // Do NOT cache transient Gemini errors so the next call retries Gemini cleanly
+                    (local, false)
                 }
             }
         } else {
-            local_heuristic_analysis(ev)
+            (local_heuristic_analysis(ev, false), true)
         };
 
-        if let Ok(mut map) = self.cache.write() {
-            if map.len() > 2048 {
-                map.clear();
+        if should_cache {
+            if let Ok(mut map) = self.cache.write() {
+                if map.len() > 2048 {
+                    map.clear();
+                }
+                map.insert(key.clone(), result.clone());
             }
-            map.insert(key.clone(), result.clone());
         }
 
-        (result, key, true)
+        (result, key, should_cache)
     }
 }
 
@@ -180,9 +190,19 @@ Jawab HANYA sesuai schema JSON.",
         ev.risk_reasons.join("; ")
     );
 
+    let thinking_level = if model_name.contains("3.5-flash-lite") || model_name.contains("3.6-flash") {
+        "minimal"
+    } else {
+        "low"
+    };
+
     let body = serde_json::json!({
         "model": model_name,
         "input": prompt,
+        "generation_config": {
+            "thinking_level": thinking_level,
+            "max_output_tokens": 512
+        },
         "response_format": {
             "type": "text",
             "mime_type": "application/json",
@@ -211,7 +231,7 @@ Jawab HANYA sesuai schema JSON.",
             ("Api-Revision", "2026-05-20"),
         ],
         &body.to_string(),
-        8,
+        20,
     )?;
 
     let resp_val: serde_json::Value = serde_json::from_str(&resp_str)?;
@@ -290,7 +310,7 @@ fn extract_interaction_text(val: &serde_json::Value) -> Option<String> {
 
 /// Rich offline Smart Local Risk Analyst that translates technical network telemetry
 /// into clear, plain Indonesian guidance even without a Gemini API key.
-pub fn local_heuristic_analysis(ev: &ConnectionEvent) -> AiAnalysis {
+pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAnalysis {
     let host_label = ev
         .hostname
         .as_deref()
@@ -468,6 +488,11 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent) -> AiAnalysis {
         RiskLevel::Medium => 55,
         RiskLevel::High => 80,
     };
+    let api_hint = if has_api_key {
+        ""
+    } else {
+        " (Tambahkan Gemini API Key di Pengaturan untuk analisis AI mendalam)."
+    };
     AiAnalysis {
         provider: "local_heuristic".to_string(),
         model: "WatchDog Heuristic Analyst".to_string(),
@@ -478,8 +503,8 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent) -> AiAnalysis {
             ev.process.name, host_label, ev.dst_port
         ),
         explanation: format!(
-            "Aplikasi '{}' tidak terdaftar di paket sistem standar atau menggunakan tujuan/port yang jarang dipakai ({}:{}). Bersih dari database malware, namun pastikan Anda memang sengaja menjalankan aplikasi ini. (Tambahkan Gemini API Key di Pengaturan untuk analisis AI mendalam).",
-            ev.process.name, host_label, ev.dst_port
+            "Aplikasi '{}' tidak terdaftar di paket sistem standar atau menggunakan tujuan/port yang jarang dipakai ({}:{}). Bersih dari database malware, namun pastikan Anda memang sengaja menjalankan aplikasi ini.{}",
+            ev.process.name, host_label, ev.dst_port, api_hint
         ),
         recommended_scope: "app_host_port".to_string(),
         cached: false,

@@ -584,7 +584,10 @@ try:
         sys.stdout.buffer.write(resp.read())
 except urllib.error.HTTPError as e:
     err_body = e.read().decode("utf-8", errors="replace")
-    sys.stderr.write(f"HTTP {e.code}: {err_body[:400]}")
+    sys.stderr.write(f"HTTP {e.code}: {err_body[:300]}")
+    sys.exit(1)
+except Exception as e:
+    sys.stderr.write(f"{type(e).__name__}: {e}")
     sys.exit(1)
 "#;
 

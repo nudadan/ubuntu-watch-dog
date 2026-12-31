@@ -364,7 +364,7 @@ impl DaemonState {
         let triage = triage_event(&event);
         match triage {
             TriageOutcome::ThreatDetected(reason) => {
-                event.ai_analysis = Some(local_heuristic_analysis(&event));
+                event.ai_analysis = Some(local_heuristic_analysis(&event, !cfg.gemini_api_key.trim().is_empty()));
                 if cfg.auto_block_threats
                     && matches!(cfg.mode, FirewallMode::AutoPilot | FirewallMode::SmartGuard)
                 {
@@ -383,7 +383,7 @@ impl DaemonState {
                     if let Some(pid) = packet_id {
                         self.send_kernel_verdict(&[pid], Verdict::Allow);
                     }
-                    event.ai_analysis = Some(local_heuristic_analysis(&event));
+                    event.ai_analysis = Some(local_heuristic_analysis(&event, !cfg.gemini_api_key.trim().is_empty()));
                     event.verdict = Verdict::Allow;
                     event.verdict_reason = reason;
                     self.auto_allowed_count.fetch_add(1, Ordering::Relaxed);
