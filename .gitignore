@@ -1,0 +1,23 @@
+# Rust build artifacts
+watchdogd/target/
+
+# Python bytecode & virtualenvs
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+venv/
+
+# Runtime state, databases, sockets & logs
+*.db
+*.db-wal
+*.db-shm
+*.sock
+*.log
+.env
+
+# Editor / OS junk
+.DS_Store
+.vscode/
+.idea/
+*~

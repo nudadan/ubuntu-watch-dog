@@ -1,0 +1,19 @@
+[Unit]
+Description=WatchDog Interactive Application Firewall Daemon
+After=network-pre.target
+Wants=network-pre.target
+
+[Service]
+Type=simple
+ExecStart=/usr/local/bin/watchdogd --socket /run/watchdog/watchdog.sock --data-dir /var/lib/watchdog
+ExecStopPost=-/usr/sbin/nft delete table inet watchdog
+Restart=on-failure
+RestartSec=3
+RuntimeDirectory=watchdog
+RuntimeDirectoryMode=0755
+StateDirectory=watchdog
+StateDirectoryMode=0750
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

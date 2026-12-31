@@ -1,0 +1,13 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=WatchDog Firewall
+GenericName=Application Firewall
+Comment=Monitor trafik jaringan (IN/OUT) & konfirmasi interaktif Allow/Deny
+Exec=/usr/local/bin/watchdog-ui
+Icon=id.watchdog.Firewall
+Terminal=false
+Categories=System;Security;Network;
+Keywords=firewall;network;snitch;monitor;security;watchdog;
+StartupWMClass=id.watchdog.Firewall
+StartupNotify=true

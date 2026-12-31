@@ -1,0 +1,71 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#1e293b"/>
+      <stop offset="55%" stop-color="#0f172a"/>
+      <stop offset="100%" stop-color="#090d16"/>
+    </linearGradient>
+    <linearGradient id="shieldStroke" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#38bdf8"/>
+      <stop offset="50%" stop-color="#2ec27e"/>
+      <stop offset="100%" stop-color="#10b981"/>
+    </linearGradient>
+    <linearGradient id="dogGrad" x1="0" y1="0" x2="0.8" y2="1">
+      <stop offset="0%" stop-color="#f8fafc"/>
+      <stop offset="100%" stop-color="#cbd5e1"/>
+    </linearGradient>
+    <linearGradient id="collarGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2ec27e"/>
+      <stop offset="100%" stop-color="#38bdf8"/>
+    </linearGradient>
+    <radialGradient id="eyeGlow" cx="50%" cy="50%" r="50%">
+      <stop offset="0%" stop-color="#6ee7b7"/>
+      <stop offset="60%" stop-color="#10b981"/>
+      <stop offset="100%" stop-color="#10b981" stop-opacity="0"/>
+    </radialGradient>
+    <filter id="softShadow" x="-10%" y="-10%" width="120%" height="125%">
+      <feDropShadow dx="0" dy="4" stdDeviation="4" flood-color="#000000" flood-opacity="0.45"/>
+    </filter>
+  </defs>
+
+  <!-- Outer Shield Container -->
+  <path d="M64 8 L112 24 C112 24 114 70 102 93 C92 111 64 120 64 120 C64 120 36 111 26 93 C14 70 16 24 16 24 Z"
+        fill="url(#bgGrad)" stroke="url(#shieldStroke)" stroke-width="4.5" stroke-linejoin="round" filter="url(#softShadow)"/>
+
+  <!-- Subtle Inner Shield Rim -->
+  <path d="M64 15 L105 29 C105 29 106.5 68 96 88.5 C87.5 104 64 112 64 112 C64 112 40.5 104 32 88.5 C21.5 68 23 29 23 29 Z"
+        fill="none" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.5"/>
+
+  <!-- Subtle Network Radar Arcs -->
+  <circle cx="64" cy="60" r="34" fill="none" stroke="#2ec27e" stroke-opacity="0.14" stroke-width="1.5" stroke-dasharray="5 5"/>
+  <circle cx="64" cy="60" r="24" fill="none" stroke="#38bdf8" stroke-opacity="0.18" stroke-width="1.2"/>
+
+  <!-- Stylized Geometric WatchDog Head (Alert Guard Hound) -->
+  <!-- Left & Right Pointed Ears -->
+  <polygon points="36,52 40,26 55,40" fill="url(#dogGrad)"/>
+  <polygon points="92,52 88,26 73,40" fill="url(#dogGrad)"/>
+  <!-- Inner Ears -->
+  <polygon points="41,47 43,33 51,41" fill="#1e293b" opacity="0.65"/>
+  <polygon points="87,47 85,33 77,41" fill="#1e293b" opacity="0.65"/>
+
+  <!-- Main Head / Cheek Polygon -->
+  <polygon points="40,44 64,36 88,44 92,66 78,86 64,92 50,86 36,66" fill="url(#dogGrad)"/>
+
+  <!-- Dark Forehead Mask / Cyber Visor -->
+  <polygon points="41,51 64,46 87,51 83,65 64,61 45,65" fill="#0f172a"/>
+
+  <!-- Glowing Alert Eyes -->
+  <circle cx="53" cy="56.5" r="6.5" fill="url(#eyeGlow)"/>
+  <circle cx="75" cy="56.5" r="6.5" fill="url(#eyeGlow)"/>
+  <polygon points="48,55.5 57,54 56,58.5 49,58.5" fill="#34d399"/>
+  <polygon points="80,55.5 71,54 72,58.5 79,58.5" fill="#34d399"/>
+
+  <!-- Snout & Nose -->
+  <polygon points="56,67 72,67 68,81 64,84 60,81" fill="#cbd5e1"/>
+  <polygon points="58,72 70,72 64,79" fill="#0f172a"/>
+
+  <!-- Cyber Security Collar Accent -->
+  <path d="M47,89 Q64,97 81,89 L78,96 Q64,104 50,96 Z" fill="url(#collarGrad)"/>
+  <circle cx="64" cy="97.5" r="3.2" fill="#0f172a" stroke="#f8fafc" stroke-width="1.3"/>
+</svg>
