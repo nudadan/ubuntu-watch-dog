@@ -15,6 +15,7 @@ mod threat_intel;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::sync::{Arc, Mutex, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -113,6 +114,7 @@ struct DaemonState {
     auto_allowed_count: AtomicU64,
     threat_blocked_count: AtomicU64,
     prompted_count: AtomicU64,
+    last_state_broadcast: Mutex<Instant>,
     started_at: Instant,
     simulation_mode: bool,
 }
@@ -155,10 +157,33 @@ impl DaemonState {
     }
 
     fn broadcast_state(&self) {
+        if let Ok(mut last) = self.last_state_broadcast.lock() {
+            *last = Instant::now();
+        }
         self.broadcaster.broadcast(&ServerMessage::StateUpdate {
             config: self.current_config(),
             stats: self.stats(),
         });
+    }
+
+    /// Throttled state broadcast for high-frequency packet events (max ~2/sec).
+    fn broadcast_state_throttled(&self) {
+        let should_send = if let Ok(mut last) = self.last_state_broadcast.lock() {
+            if last.elapsed() >= Duration::from_millis(500) {
+                *last = Instant::now();
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_send {
+            self.broadcaster.broadcast(&ServerMessage::StateUpdate {
+                config: self.current_config(),
+                stats: self.stats(),
+            });
+        }
     }
 
     fn send_kernel_verdict(&self, packet_ids: &[u32], verdict: Verdict) {
@@ -187,11 +212,11 @@ impl DaemonState {
         }
         self.broadcaster
             .broadcast(&ServerMessage::ConnectionEvent { event });
-        self.broadcast_state();
+        self.broadcast_state_throttled();
     }
 
     /// Process a single intercepted live NFQUEUE packet.
-    fn handle_nfq_packet(&self, nfq_pkt: NfqPacket) {
+    fn handle_nfq_packet(self: &Arc<Self>, nfq_pkt: NfqPacket) {
         let cfg = self.current_config();
 
         // Fast bypass if paused
@@ -309,7 +334,9 @@ impl DaemonState {
     }
 
     /// Core decision pipeline shared by live NFQUEUE packets and simulated events.
-    fn evaluate_or_prompt(&self, mut event: ConnectionEvent, packet_id: Option<u32>) {
+    /// Zero blocking cloud-AI calls on the hot packet path: uses instant local/cached AI,
+    /// then upgrades open prompts asynchronously with Gemini (bounded & deduplicated).
+    fn evaluate_or_prompt(self: &Arc<Self>, mut event: ConnectionEvent, packet_id: Option<u32>) {
         let cfg = self.current_config();
 
         if cfg.mode == FirewallMode::Paused {
@@ -392,18 +419,12 @@ impl DaemonState {
                 }
             }
             TriageOutcome::NeedsAiOrReview => {
-                let (ai, cache_key, fresh) = self.ai_analyst.analyze(
+                // Zero-latency lookup: uses cached Gemini/local result or instant local heuristic
+                let (ai, needs_gemini_upgrade) = self.ai_analyst.analyze_fast(
                     &event,
                     &cfg.gemini_api_key,
-                    &cfg.gemini_model,
                     cfg.enable_ai_analysis,
-                    false,
                 );
-                if fresh {
-                    let _ = self
-                        .storage
-                        .upsert_ai_cache(&cache_key, &ai, Utc::now().timestamp());
-                }
                 let ai_allows_safely = cfg.mode == FirewallMode::AutoPilot
                     && ai.verdict == "allow"
                     && ai.risk_score <= 25
@@ -421,20 +442,16 @@ impl DaemonState {
                     self.record_and_broadcast_event(event);
                     return;
                 }
+                // Note: if this flow creates a new deduplicated prompt below, we will trigger
+                // a single non-blocking background Gemini upgrade for that prompt!
+                let _ = needs_gemini_upgrade;
             }
             TriageOutcome::MustPromptUser => {
-                let (ai, cache_key, fresh) = self.ai_analyst.analyze(
+                let (ai, _) = self.ai_analyst.analyze_fast(
                     &event,
                     &cfg.gemini_api_key,
-                    &cfg.gemini_model,
                     cfg.enable_ai_analysis,
-                    false,
                 );
-                if fresh {
-                    let _ = self
-                        .storage
-                        .upsert_ai_cache(&cache_key, &ai, Utc::now().timestamp());
-                }
                 event.ai_analysis = Some(ai);
             }
         }
@@ -458,22 +475,24 @@ impl DaemonState {
             return;
         }
 
-        // Ensure interactive prompts in Interactive mode also carry an AI / Local Analyst assessment
-        if event.ai_analysis.is_none() {
-            let (ai, cache_key, fresh) = self.ai_analyst.analyze(
+        // Ensure interactive prompts in Interactive mode also carry an instant local/cached AI assessment
+        let needs_async_gemini = if event.ai_analysis.is_none() {
+            let (ai, upgrade) = self.ai_analyst.analyze_fast(
                 &event,
                 &cfg.gemini_api_key,
-                &cfg.gemini_model,
                 cfg.enable_ai_analysis,
-                false,
             );
-            if fresh {
-                let _ = self
-                    .storage
-                    .upsert_ai_cache(&cache_key, &ai, Utc::now().timestamp());
-            }
             event.ai_analysis = Some(ai);
-        }
+            upgrade
+        } else {
+            cfg.enable_ai_analysis
+                && !cfg.gemini_api_key.trim().is_empty()
+                && event
+                    .ai_analysis
+                    .as_ref()
+                    .map(|a| a.provider != "gemini")
+                    .unwrap_or(true)
+        };
 
         // 4. Deduplicate retransmitted SYN packets for an already-pending prompt
         let remote_ip = match event.direction {
@@ -558,7 +577,30 @@ impl DaemonState {
                 .broadcast(&ServerMessage::PromptRequest { prompt: payload });
         }
 
-        self.broadcast_state();
+        // Non-blocking async Gemini AI upgrade ONLY once per deduplicated prompt!
+        if needs_async_gemini {
+            let st = Arc::clone(self);
+            let ev_clone = event.clone();
+            let api_key = cfg.gemini_api_key.clone();
+            let model = cfg.gemini_model.clone();
+            thread::spawn(move || {
+                let (ai, cache_key, should_persist) =
+                    st.ai_analyst.analyze(&ev_clone, &api_key, &model, true, false);
+                if should_persist {
+                    let _ = st
+                        .storage
+                        .upsert_ai_cache(&cache_key, &ai, Utc::now().timestamp());
+                }
+                if ai.provider == "gemini" {
+                    st.broadcaster.broadcast(&ServerMessage::AiAnalysisResult {
+                        event_id: ev_clone.id,
+                        analysis: ai,
+                    });
+                }
+            });
+        }
+
+        self.broadcast_state_throttled();
     }
 
     fn resolve_prompt(&self, decision: PromptDecision) -> Result<String> {
@@ -1497,6 +1539,7 @@ fn main() -> Result<()> {
         auto_allowed_count: AtomicU64::new(0),
         threat_blocked_count: AtomicU64::new(0),
         prompted_count: AtomicU64::new(0),
+        last_state_broadcast: Mutex::new(Instant::now()),
         started_at: Instant::now(),
         simulation_mode: args.simulate,
     });
@@ -1617,21 +1660,40 @@ fn main() -> Result<()> {
             }
         }));
 
-        // Thread 2: Main IN/OUT packet firewall loop
-        let main_state = Arc::clone(&state);
+        // Thread 2: Bounded 8-worker packet processing pool (prevents thread/RAM explosions!)
+        let (pkt_tx, pkt_rx) = mpsc::sync_channel::<NfqPacket>(512);
+        let shared_rx = Arc::new(Mutex::new(pkt_rx));
+        for _ in 0..8 {
+            let rx = Arc::clone(&shared_rx);
+            let st = Arc::clone(&state);
+            let sd = Arc::clone(&shutdown);
+            worker_handles.push(thread::spawn(move || {
+                while !sd.load(Ordering::Relaxed) {
+                    let pkt_opt = {
+                        let guard = rx.lock().unwrap();
+                        guard.recv_timeout(Duration::from_millis(250)).ok()
+                    };
+                    if let Some(pkt) = pkt_opt {
+                        st.handle_nfq_packet(pkt);
+                    }
+                }
+            }));
+        }
+
+        // NFQUEUE reader loop feeds the bounded pool (fail-open if saturated)
         let main_sd = Arc::clone(&shutdown);
+        let main_sender = main_nfq.verdict_sender();
         worker_handles.push(thread::spawn(move || {
             let mut buf = vec![0u8; 65536];
             while !main_sd.load(Ordering::Relaxed) {
                 match main_nfq.recv_packets(&mut buf) {
                     Ok(packets) => {
                         for pkt in packets {
-                            // Spawn fast worker for enrichment & rule evaluation so the NFQUEUE
-                            // reader never stalls behind GeoIP/PTR or pending prompts
-                            let st = Arc::clone(&main_state);
-                            thread::spawn(move || {
-                                st.handle_nfq_packet(pkt);
-                            });
+                            let pid = pkt.packet_id;
+                            if let Err(mpsc::TrySendError::Full(_)) = pkt_tx.try_send(pkt) {
+                                // Fail-open under extreme burst so network never stalls
+                                let _ = main_sender.send_verdict(pid, Verdict::Allow);
+                            }
                         }
                     }
                     Err(e) => {

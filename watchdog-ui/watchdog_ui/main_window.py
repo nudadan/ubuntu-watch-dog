@@ -66,6 +66,9 @@ class WatchDogWindow(Adw.ApplicationWindow):
         self._open_inspectors: dict[str, EventDetailsView] = {}
         self._ui_prefs = load_ui_prefs()
         self._force_quit = False
+        self._events_dirty = False
+        self._displayed_event_rows = 0
+        self._has_empty_event_row = False
 
         self._prompt_window = PromptWindow(
             app,
@@ -96,6 +99,9 @@ class WatchDogWindow(Adw.ApplicationWindow):
             self.set_visible(False)
         else:
             self.set_visible(True)
+            if self._events_dirty:
+                self._events_dirty = False
+                self._render_events_list()
             self.present()
         self._tray.notify_menu_updated()
 
@@ -439,12 +445,132 @@ class WatchDogWindow(Adw.ApplicationWindow):
         verdict = ver_map.get(self._verdict_filter.get_selected())
         self._client.get_events(limit=250, search=search, verdict=verdict, direction=direction)
 
+    def _build_event_row(self, ev: dict[str, Any]) -> Gtk.ListBoxRow:
+        row = Gtk.ListBoxRow()
+        row._event_data = ev  # type: ignore[attr-defined]
+        hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
+        hbox.add_css_class("event-row")
+
+        # Time
+        t_lbl = Gtk.Label(label=_fmt_ts(int(ev.get("timestamp", 0))), xalign=0)
+        t_lbl.set_width_chars(14)
+        t_lbl.add_css_class("subtle-caption")
+        hbox.append(t_lbl)
+
+        # Direction pill
+        direction = ev.get("direction", "outbound")
+        d_lbl = Gtk.Label(label="↓ IN" if direction == "inbound" else "↑ OUT")
+        d_lbl.add_css_class("pill-badge")
+        d_lbl.add_css_class("dir-inbound" if direction == "inbound" else "dir-outbound")
+        d_lbl.set_valign(Gtk.Align.CENTER)
+        hbox.append(d_lbl)
+
+        # Verdict pill
+        verdict = ev.get("verdict", "allow")
+        v_lbl = Gtk.Label(label="ALLOW" if verdict == "allow" else "DENY")
+        v_lbl.add_css_class("pill-badge")
+        v_lbl.add_css_class("verdict-allow" if verdict == "allow" else "verdict-deny")
+        v_lbl.set_valign(Gtk.Align.CENTER)
+        hbox.append(v_lbl)
+
+        # Threat Intel / Auto-Pilot tag pill
+        ti = ev.get("threat_intel") or {}
+        reason_str = str(ev.get("verdict_reason") or "")
+        if ti.get("matched"):
+            t_tag = Gtk.Label(label="⛔ THREAT")
+            t_tag.add_css_class("pill-badge")
+            t_tag.add_css_class("pill-threat")
+            t_tag.set_valign(Gtk.Align.CENTER)
+            hbox.append(t_tag)
+        elif reason_str.startswith("auto_"):
+            a_tag = Gtk.Label(label="AUTO")
+            a_tag.add_css_class("pill-badge")
+            a_tag.add_css_class("pill-auto")
+            a_tag.set_valign(Gtk.Align.CENTER)
+            hbox.append(a_tag)
+
+        # Risk pill
+        risk_lvl = ev.get("risk_level", "low")
+        _, risk_css = format_risk_label(risk_lvl)
+        r_lbl = Gtk.Label(label=risk_lvl.upper())
+        r_lbl.add_css_class("pill-badge")
+        r_lbl.add_css_class(risk_css)
+        r_lbl.set_valign(Gtk.Align.CENTER)
+        hbox.append(r_lbl)
+
+        # Main info column: Process -> Destination
+        proc = ev.get("process") or {}
+        geo = ev.get("geo") or {}
+        app_name = proc.get("name") or "unknown"
+        pid = proc.get("pid")
+        remote_ip = ev.get("src_ip") if direction == "inbound" else ev.get("dst_ip")
+        host = ev.get("hostname") or remote_ip
+        port = ev.get("dst_port", 0)
+        svc = ev.get("service_name")
+        port_str = f"{port}/{svc}" if svc else str(port)
+
+        info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
+        info_col.set_hexpand(True)
+
+        top_text = f"{app_name}" + (f" (PID {pid})" if pid is not None else "")
+        if direction == "inbound":
+            top_text = f"{host}  →  {top_text} :{port_str}"
+        else:
+            top_text = f"{top_text}  →  {host}:{port_str}"
+
+        top_lbl = Gtk.Label(label=top_text, xalign=0)
+        top_lbl.add_css_class("heading")
+        top_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        info_col.append(top_lbl)
+
+        sub_parts = []
+        if proc.get("exe_path"):
+            sub_parts.append(proc["exe_path"])
+        if ev.get("hostname") and remote_ip:
+            sub_parts.append(f"IP: {remote_ip}")
+        loc_parts = [p for p in [geo.get("country_code"), geo.get("org") or geo.get("isp")] if p]
+        if loc_parts:
+            sub_parts.append(" • ".join(loc_parts))
+        if ev.get("verdict_reason"):
+            sub_parts.append(f"[{ev['verdict_reason']}]")
+
+        sub_lbl = Gtk.Label(label="   |   ".join(sub_parts), xalign=0)
+        sub_lbl.add_css_class("subtle-caption")
+        sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
+        info_col.append(sub_lbl)
+
+        hbox.append(info_col)
+        row.set_child(hbox)
+        return row
+
+    def _prepend_event_row(self, ev: dict[str, Any]) -> None:
+        """O(1) incremental row insert — prevents GTK4 100% CPU freeze under burst traffic."""
+        if self._has_empty_event_row:
+            first = self._events_list.get_first_child()
+            if first is not None:
+                self._events_list.remove(first)
+            self._has_empty_event_row = False
+            self._displayed_event_rows = 0
+
+        self._events_list.prepend(self._build_event_row(ev))
+        self._displayed_event_rows += 1
+
+        max_rows = 150
+        while self._displayed_event_rows > max_rows:
+            last = self._events_list.get_last_child()
+            if last is None:
+                break
+            self._events_list.remove(last)
+            self._displayed_event_rows -= 1
+
     def _render_events_list(self) -> None:
         child = self._events_list.get_first_child()
         while child is not None:
             nxt = child.get_next_sibling()
             self._events_list.remove(child)
             child = nxt
+        self._displayed_event_rows = 0
+        self._has_empty_event_row = False
 
         if not self._events:
             empty = Adw.ActionRow()
@@ -454,111 +580,18 @@ class WatchDogWindow(Adw.ApplicationWindow):
                 "Trafik masuk & keluar akan tampil real-time di sini. Klik '▶ Uji Alert' untuk simulasi, atau klik 'Mode Live' untuk mengawasi jaringan PC ini."
             )
             self._events_list.append(empty)
+            self._has_empty_event_row = True
             return
 
-        for idx, ev in enumerate(self._events[:250]):
-            row = Gtk.ListBoxRow()
-            row._event_index = idx  # type: ignore[attr-defined]
-            hbox = Gtk.Box(orientation=Gtk.Orientation.HORIZONTAL, spacing=10)
-            hbox.add_css_class("event-row")
-
-            # Time
-            t_lbl = Gtk.Label(label=_fmt_ts(int(ev.get("timestamp", 0))), xalign=0)
-            t_lbl.set_width_chars(14)
-            t_lbl.add_css_class("subtle-caption")
-            hbox.append(t_lbl)
-
-            # Direction pill
-            direction = ev.get("direction", "outbound")
-            d_lbl = Gtk.Label(label="↓ IN" if direction == "inbound" else "↑ OUT")
-            d_lbl.add_css_class("pill-badge")
-            d_lbl.add_css_class("dir-inbound" if direction == "inbound" else "dir-outbound")
-            d_lbl.set_valign(Gtk.Align.CENTER)
-            hbox.append(d_lbl)
-
-            # Verdict pill
-            verdict = ev.get("verdict", "allow")
-            v_lbl = Gtk.Label(label="ALLOW" if verdict == "allow" else "DENY")
-            v_lbl.add_css_class("pill-badge")
-            v_lbl.add_css_class("verdict-allow" if verdict == "allow" else "verdict-deny")
-            v_lbl.set_valign(Gtk.Align.CENTER)
-            hbox.append(v_lbl)
-
-            # Threat Intel / Auto-Pilot tag pill
-            ti = ev.get("threat_intel") or {}
-            reason_str = str(ev.get("verdict_reason") or "")
-            if ti.get("matched"):
-                t_tag = Gtk.Label(label="⛔ THREAT")
-                t_tag.add_css_class("pill-badge")
-                t_tag.add_css_class("pill-threat")
-                t_tag.set_valign(Gtk.Align.CENTER)
-                hbox.append(t_tag)
-            elif reason_str.startswith("auto_"):
-                a_tag = Gtk.Label(label="AUTO")
-                a_tag.add_css_class("pill-badge")
-                a_tag.add_css_class("pill-auto")
-                a_tag.set_valign(Gtk.Align.CENTER)
-                hbox.append(a_tag)
-
-            # Risk pill
-            risk_lvl = ev.get("risk_level", "low")
-            _, risk_css = format_risk_label(risk_lvl)
-            r_lbl = Gtk.Label(label=risk_lvl.upper())
-            r_lbl.add_css_class("pill-badge")
-            r_lbl.add_css_class(risk_css)
-            r_lbl.set_valign(Gtk.Align.CENTER)
-            hbox.append(r_lbl)
-
-            # Main info column: Process -> Destination
-            proc = ev.get("process") or {}
-            geo = ev.get("geo") or {}
-            app_name = proc.get("name") or "unknown"
-            pid = proc.get("pid")
-            remote_ip = ev.get("src_ip") if direction == "inbound" else ev.get("dst_ip")
-            host = ev.get("hostname") or remote_ip
-            port = ev.get("dst_port", 0)
-            svc = ev.get("service_name")
-            port_str = f"{port}/{svc}" if svc else str(port)
-
-            info_col = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=2)
-            info_col.set_hexpand(True)
-
-            top_text = f"{app_name}" + (f" (PID {pid})" if pid is not None else "")
-            if direction == "inbound":
-                top_text = f"{host}  →  {top_text} :{port_str}"
-            else:
-                top_text = f"{top_text}  →  {host}:{port_str}"
-
-            top_lbl = Gtk.Label(label=top_text, xalign=0)
-            top_lbl.add_css_class("heading")
-            top_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            info_col.append(top_lbl)
-
-            sub_parts = []
-            if proc.get("exe_path"):
-                sub_parts.append(proc["exe_path"])
-            if ev.get("hostname") and remote_ip:
-                sub_parts.append(f"IP: {remote_ip}")
-            loc_parts = [p for p in [geo.get("country_code"), geo.get("org") or geo.get("isp")] if p]
-            if loc_parts:
-                sub_parts.append(" • ".join(loc_parts))
-            if ev.get("verdict_reason"):
-                sub_parts.append(f"[{ev['verdict_reason']}]")
-
-            sub_lbl = Gtk.Label(label="   |   ".join(sub_parts), xalign=0)
-            sub_lbl.add_css_class("subtle-caption")
-            sub_lbl.set_ellipsize(Pango.EllipsizeMode.END)
-            info_col.append(sub_lbl)
-
-            hbox.append(info_col)
-            row.set_child(hbox)
-            self._events_list.append(row)
+        for ev in self._events[:150]:
+            self._events_list.append(self._build_event_row(ev))
+            self._displayed_event_rows += 1
 
     def _on_event_row_activated(self, _listbox: Gtk.ListBox, row: Gtk.ListBoxRow) -> None:
-        idx = getattr(row, "_event_index", None)
-        if idx is None or idx >= len(self._events):
+        ev = getattr(row, "_event_data", None)
+        if ev is None:
             return
-        self._open_event_inspector(self._events[idx])
+        self._open_event_inspector(ev)
 
     def _open_event_inspector(self, ev: dict[str, Any]) -> None:
         win = Adw.Window(transient_for=self, modal=True)
@@ -1350,7 +1383,11 @@ class WatchDogWindow(Adw.ApplicationWindow):
         elif name == "apps":
             self._client.get_app_summary()
         elif name == "traffic":
-            self._refresh_events_query()
+            if self._events_dirty:
+                self._events_dirty = False
+                self._render_events_list()
+            else:
+                self._refresh_events_query()
         elif name == "settings":
             self._refresh_daemon_boot_status()
 
@@ -1403,9 +1440,13 @@ class WatchDogWindow(Adw.ApplicationWindow):
             self._client.get_app_summary()
 
         elif mtype == "state_update":
-            self._config = msg.get("config") or self._config
+            new_cfg = msg.get("config")
+            cfg_changed = bool(new_cfg and new_cfg != self._config)
+            if new_cfg:
+                self._config = new_cfg
             self._stats = msg.get("stats") or self._stats
-            self._sync_settings_ui()
+            if cfg_changed:
+                self._sync_settings_ui()
             self._update_stats_ui()
 
         elif mtype == "prompt_request":
@@ -1433,14 +1474,18 @@ class WatchDogWindow(Adw.ApplicationWindow):
             ev = msg.get("event")
             if ev:
                 self._events.insert(0, ev)
-                self._events = self._events[:300]
+                if len(self._events) > 250:
+                    self._events.pop()
                 if str(ev.get("verdict_reason", "")).startswith("auto_block_threat_intel"):
                     ti = ev.get("threat_intel") or {}
                     self._show_toast(
                         f"⛔ Ancaman diblokir otomatis: {ti.get('feed', 'Threat Intel')} ({ev.get('dst_ip')})"
                     )
                 if not self._search_entry.get_text().strip():
-                    self._render_events_list()
+                    if self.get_visible() and self._view_stack.get_visible_child_name() == "traffic":
+                        self._prepend_event_row(ev)
+                    else:
+                        self._events_dirty = True
 
         elif mtype == "ai_analysis_result":
             ev_id = str(msg.get("event_id", ""))
@@ -1454,8 +1499,12 @@ class WatchDogWindow(Adw.ApplicationWindow):
                     break
 
         elif mtype == "events_history":
-            self._events = msg.get("events") or []
-            self._render_events_list()
+            self._events = (msg.get("events") or [])[:250]
+            if self.get_visible():
+                self._events_dirty = False
+                self._render_events_list()
+            else:
+                self._events_dirty = True
 
         elif mtype == "rules_list":
             self._rules = msg.get("rules") or []

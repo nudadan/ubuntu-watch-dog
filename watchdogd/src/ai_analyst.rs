@@ -1,11 +1,16 @@
 //! AI Risk Analyst for WatchDog v2.
 //!
 //! Uses Google Gemini Interactions API (`gemini-3.8-flash` by default, structured JSON output)
-//! over a `SO_MARK = 0x5744`-exempt HTTPS socket, with SQLite/in-memory caching and a
-//! comprehensive Smart Local Heuristic Analyst fallback when running offline or without an API key.
+//! over a `SO_MARK = 0x5744`-exempt HTTPS socket, protected by:
+//! - Bounded concurrency (max 2 simultaneous Gemini calls to prevent process/RAM storms)
+//! - In-flight deduplication (same flow never triggers duplicate Gemini calls)
+//! - 60-second circuit-breaker cooldown after network/SSL failures
+//! - SQLite/in-memory caching + instant Smart Local Heuristic Analyst fallback.
 
-use std::collections::HashMap;
-use std::sync::RwLock;
+use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
+use std::time::{Duration, Instant};
 
 use anyhow::{anyhow, Result};
 use tracing::warn;
@@ -13,14 +18,23 @@ use tracing::warn;
 use crate::models::{AiAnalysis, ConnectionEvent, Direction, Protocol, RiskLevel};
 use crate::threat_intel::marked_https_post_json;
 
+const MAX_CONCURRENT_GEMINI: usize = 2;
+const FAILURE_COOLDOWN_SECS: u64 = 60;
+
 pub struct AiAnalyst {
     cache: RwLock<HashMap<String, AiAnalysis>>,
+    in_flight: Mutex<HashSet<String>>,
+    active_calls: AtomicUsize,
+    cooldown_until: Mutex<Option<Instant>>,
 }
 
 impl AiAnalyst {
     pub fn new() -> Self {
         Self {
             cache: RwLock::new(HashMap::new()),
+            in_flight: Mutex::new(HashSet::new()),
+            active_calls: AtomicUsize::new(0),
+            cooldown_until: Mutex::new(None),
         }
     }
 
@@ -58,7 +72,32 @@ impl AiAnalyst {
         )
     }
 
-    /// Analyze a connection event. Returns `(AiAnalysis, cache_key, freshly_computed)`.
+    /// Fast, zero-latency lookup: returns cached Gemini/local analysis or computes instant local heuristic.
+    /// Returns `(analysis, needs_async_gemini_upgrade)`.
+    pub fn analyze_fast(
+        &self,
+        ev: &ConnectionEvent,
+        api_key: &str,
+        enable_remote_ai: bool,
+    ) -> (AiAnalysis, bool) {
+        let key = Self::cache_key(ev);
+        let has_key = enable_remote_ai && !api_key.trim().is_empty();
+
+        if let Ok(map) = self.cache.read() {
+            if let Some(existing) = map.get(&key) {
+                let mut hit = existing.clone();
+                hit.cached = true;
+                let needs_upgrade = has_key && hit.provider != "gemini";
+                return (hit, needs_upgrade);
+            }
+        }
+
+        let local = local_heuristic_analysis(ev, has_key);
+        (local, has_key)
+    }
+
+    /// Run full AI analysis (called from background task or explicit user click `✨ Analisa AI`).
+    /// Enforces max concurrency, in-flight deduplication, and circuit-breaker cooldown.
     pub fn analyze(
         &self,
         ev: &ConnectionEvent,
@@ -68,15 +107,14 @@ impl AiAnalyst {
         force_refresh: bool,
     ) -> (AiAnalysis, String, bool) {
         let key = Self::cache_key(ev);
+        let has_key = enable_remote_ai && !api_key.trim().is_empty();
 
         if !force_refresh {
             if let Ok(map) = self.cache.read() {
                 if let Some(existing) = map.get(&key) {
                     let mut hit = existing.clone();
                     hit.cached = true;
-                    // If user now configured a Gemini API key, upgrade cached local_heuristic
-                    let should_upgrade =
-                        enable_remote_ai && !api_key.trim().is_empty() && hit.provider != "gemini";
+                    let should_upgrade = has_key && hit.provider != "gemini";
                     if !should_upgrade {
                         return (hit, key, false);
                     }
@@ -84,41 +122,89 @@ impl AiAnalyst {
             }
         }
 
-        let (result, should_cache) = if enable_remote_ai && !api_key.trim().is_empty() {
-            match call_gemini_interactions(ev, api_key.trim(), model) {
-                Ok(ai) => (ai, true),
-                Err(e) => {
-                    warn!("Gemini AI analysis failed (falling back to local analyst): {e}");
-                    let mut local = local_heuristic_analysis(ev, true);
-                    let short_err = e
-                        .to_string()
-                        .lines()
-                        .last()
-                        .unwrap_or("timeout/network error")
-                        .trim()
-                        .to_string();
-                    local.explanation = format!(
-                        "{} (Fallback lokal — Gemini API gagal: {short_err})",
-                        local.explanation
-                    );
-                    // Do NOT cache transient Gemini errors so the next call retries Gemini cleanly
-                    (local, false)
-                }
-            }
-        } else {
-            (local_heuristic_analysis(ev, false), true)
-        };
+        if !has_key {
+            let local = local_heuristic_analysis(ev, false);
+            self.insert_mem_cache(&key, &local);
+            return (local, key, true);
+        }
 
-        if should_cache {
-            if let Ok(mut map) = self.cache.write() {
-                if map.len() > 2048 {
-                    map.clear();
+        // Check circuit-breaker cooldown (unless user explicitly clicked Analisa AI)
+        if !force_refresh {
+            if let Ok(cd) = self.cooldown_until.lock() {
+                if let Some(until) = *cd {
+                    if Instant::now() < until {
+                        let mut local = local_heuristic_analysis(ev, true);
+                        local.explanation = format!(
+                            "{} (Gemini API sedang jeda sementara setelah error jaringan; klik 'Analisa AI' untuk coba lagi.)",
+                            local.explanation
+                        );
+                        return (local, key, false);
+                    }
                 }
-                map.insert(key.clone(), result.clone());
             }
         }
 
-        (result, key, should_cache)
+        // Deduplicate concurrent calls for the exact same flow
+        {
+            let mut inflight = self.in_flight.lock().unwrap();
+            if inflight.contains(&key) {
+                return (local_heuristic_analysis(ev, true), key, false);
+            }
+            // Enforce strict concurrency cap so we NEVER fork-storm python3 subprocesses
+            let prev = self.active_calls.fetch_add(1, Ordering::SeqCst);
+            if prev >= MAX_CONCURRENT_GEMINI {
+                self.active_calls.fetch_sub(1, Ordering::SeqCst);
+                return (local_heuristic_analysis(ev, true), key, false);
+            }
+            inflight.insert(key.clone());
+        }
+
+        // Execute Gemini call and always release concurrency slot + in_flight entry
+        let timeout_secs = if force_refresh { 20 } else { 12 };
+        let call_result = call_gemini_interactions(ev, api_key.trim(), model, timeout_secs);
+
+        self.active_calls.fetch_sub(1, Ordering::SeqCst);
+        if let Ok(mut inflight) = self.in_flight.lock() {
+            inflight.remove(&key);
+        }
+
+        match call_result {
+            Ok(ai) => {
+                if let Ok(mut cd) = self.cooldown_until.lock() {
+                    *cd = None;
+                }
+                self.insert_mem_cache(&key, &ai);
+                (ai, key, true)
+            }
+            Err(e) => {
+                warn!("Gemini AI analysis failed (entering {FAILURE_COOLDOWN_SECS}s cooldown): {e}");
+                if let Ok(mut cd) = self.cooldown_until.lock() {
+                    *cd = Some(Instant::now() + Duration::from_secs(FAILURE_COOLDOWN_SECS));
+                }
+                let mut local = local_heuristic_analysis(ev, true);
+                let short_err = e
+                    .to_string()
+                    .lines()
+                    .last()
+                    .unwrap_or("timeout/network error")
+                    .trim()
+                    .to_string();
+                local.explanation = format!(
+                    "{} (Fallback lokal — Gemini API gagal: {short_err})",
+                    local.explanation
+                );
+                (local, key, false)
+            }
+        }
+    }
+
+    fn insert_mem_cache(&self, key: &str, ai: &AiAnalysis) {
+        if let Ok(mut map) = self.cache.write() {
+            if map.len() > 2048 {
+                map.clear();
+            }
+            map.insert(key.to_string(), ai.clone());
+        }
     }
 }
 
@@ -126,6 +212,7 @@ fn call_gemini_interactions(
     ev: &ConnectionEvent,
     api_key: &str,
     model: &str,
+    timeout_secs: u64,
 ) -> Result<AiAnalysis> {
     let model_name = if model.trim().is_empty() {
         "gemini-3.8-flash"
@@ -231,7 +318,7 @@ Jawab HANYA sesuai schema JSON.",
             ("Api-Revision", "2026-05-20"),
         ],
         &body.to_string(),
-        20,
+        timeout_secs,
     )?;
 
     let resp_val: serde_json::Value = serde_json::from_str(&resp_str)?;
@@ -281,7 +368,6 @@ Jawab HANYA sesuai schema JSON.",
 }
 
 fn extract_interaction_text(val: &serde_json::Value) -> Option<String> {
-    // Interactions API (2026-05-20): steps[] -> content[] -> text
     if let Some(steps) = val.get("steps").and_then(|s| s.as_array()) {
         for step in steps.iter().rev() {
             if let Some(content) = step.get("content").and_then(|c| c.as_array()) {
@@ -295,7 +381,6 @@ fn extract_interaction_text(val: &serde_json::Value) -> Option<String> {
             }
         }
     }
-    // Fallback: outputs[] -> text
     if let Some(outputs) = val.get("outputs").and_then(|o| o.as_array()) {
         for item in outputs.iter().rev() {
             if let Some(t) = item.get("text").and_then(|x| x.as_str()) {
@@ -309,7 +394,7 @@ fn extract_interaction_text(val: &serde_json::Value) -> Option<String> {
 }
 
 /// Rich offline Smart Local Risk Analyst that translates technical network telemetry
-/// into clear, plain Indonesian guidance even without a Gemini API key.
+/// into clear, plain Indonesian guidance with zero latency.
 pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAnalysis {
     let host_label = ev
         .hostname
@@ -320,7 +405,6 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAn
             &ev.dst_ip
         });
 
-    // 1. Confirmed Threat Intelligence hit
     if ev.threat_intel.matched {
         return AiAnalysis {
             provider: "local_heuristic".to_string(),
@@ -337,7 +421,6 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAn
         };
     }
 
-    // 2. Deleted binary or /tmp execution
     if ev.process.exe_deleted
         || ev.process.exe_path.starts_with("/tmp/")
         || ev.process.exe_path.starts_with("/dev/shm/")
@@ -357,7 +440,6 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAn
         };
     }
 
-    // 3. Public Inbound connection
     if ev.direction == Direction::Inbound && !ev.geo.is_private {
         return AiAnalysis {
             provider: "local_heuristic".to_string(),
@@ -376,7 +458,6 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAn
         };
     }
 
-    // 4. Well-known Local LAN protocols explained in plain Indonesian
     if ev.geo.is_private {
         let (summary, expl, score, verdict) = match (ev.protocol, ev.dst_port) {
             (Protocol::Udp, 5353) => (
@@ -434,7 +515,6 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAn
         };
     }
 
-    // 5. Verified package + HTTPS/DNS/NTP to reputable org
     let org_lower = ev
         .geo
         .org
@@ -482,7 +562,6 @@ pub fn local_heuristic_analysis(ev: &ConnectionEvent, has_api_key: bool) -> AiAn
         };
     }
 
-    // 6. Default ambiguous / Medium-risk guidance
     let score = match ev.risk_level {
         RiskLevel::Low => 28,
         RiskLevel::Medium => 55,

@@ -7,6 +7,7 @@ with zero GTK3 conflicts and zero external dependencies.
 from __future__ import annotations
 
 import os
+import time
 from typing import Any, Callable, Optional
 
 from gi.repository import Gio, GLib
@@ -154,6 +155,7 @@ class WatchDogTray:
 
         self._status_text = "WatchDog — Menghubungkan..."
         self._current_mode = "auto_pilot"
+        self._last_dbus_notify = 0.0
         self._icon_theme_path = str(get_icon_theme_dir() / "hicolor" / "scalable" / "apps")
 
     @property
@@ -264,9 +266,17 @@ class WatchDogTray:
             self._active = False
 
     def update_state(self, status_text: str, current_mode: str) -> None:
+        mode_changed = current_mode != self._current_mode
+        text_changed = status_text != self._status_text
         self._status_text = status_text
         self._current_mode = current_mode
-        self.notify_menu_updated()
+        if not mode_changed and not text_changed:
+            return
+        now = time.monotonic()
+        # Throttle routine counter updates to at most once every 2.5s so GNOME Shell stays snappy
+        if mode_changed or (now - self._last_dbus_notify) >= 2.5:
+            self._last_dbus_notify = now
+            self.notify_menu_updated()
 
     def notify_menu_updated(self) -> None:
         if self._bus is None or not self._active:

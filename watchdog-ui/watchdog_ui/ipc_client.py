@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import collections
 import json
 import socket
 import threading
@@ -12,7 +13,7 @@ from gi.repository import GLib
 
 
 class WatchDogClient:
-    """Connects to watchdogd over a Unix socket and dispatches events on the GLib main loop."""
+    """Connects to watchdogd over a Unix socket and dispatches batched events on the GLib main loop."""
 
     def __init__(
         self,
@@ -25,6 +26,9 @@ class WatchDogClient:
         self._on_connection_changed = on_connection_changed
         self._sock: Optional[socket.socket] = None
         self._write_lock = threading.Lock()
+        self._queue_lock = threading.Lock()
+        self._msg_queue: collections.deque[dict[str, Any]] = collections.deque(maxlen=400)
+        self._drain_timer_id: Optional[int] = None
         self._stop_event = threading.Event()
         self._connected = False
         self._thread: Optional[threading.Thread] = None
@@ -34,6 +38,8 @@ class WatchDogClient:
         return self._connected
 
     def start(self) -> None:
+        if self._drain_timer_id is None:
+            self._drain_timer_id = GLib.timeout_add(60, self._drain_queue_on_main_loop)
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
@@ -43,6 +49,38 @@ class WatchDogClient:
     def stop(self) -> None:
         self._stop_event.set()
         self._close_socket()
+        if self._drain_timer_id is not None:
+            try:
+                GLib.source_remove(self._drain_timer_id)
+            except Exception:
+                pass
+            self._drain_timer_id = None
+
+    def _drain_queue_on_main_loop(self) -> bool:
+        """Drain queued IPC messages in bounded batches so GTK4 never freezes under packet bursts."""
+        batch: list[dict[str, Any]] = []
+        latest_state: Optional[dict[str, Any]] = None
+        with self._queue_lock:
+            for _ in range(30):
+                if not self._msg_queue:
+                    break
+                msg = self._msg_queue.popleft()
+                if msg.get("type") == "state_update":
+                    # Coalesce multiple state updates into the newest one
+                    latest_state = msg
+                else:
+                    batch.append(msg)
+        for msg in batch:
+            try:
+                self._on_message(msg)
+            except Exception:
+                pass
+        if latest_state is not None:
+            try:
+                self._on_message(latest_state)
+            except Exception:
+                pass
+        return True
 
     def switch_socket(self, new_socket_path: str) -> None:
         """Switch to a different daemon Unix socket (e.g., Simulation -> Live NFQUEUE)."""
@@ -96,7 +134,13 @@ class WatchDogClient:
                                 continue
                             try:
                                 msg = json.loads(text)
-                                GLib.idle_add(self._on_message, msg)
+                                mtype = msg.get("type")
+                                # Deliver urgent prompts immediately; batch high-frequency traffic events
+                                if mtype in ("prompt_request", "prompt_resolved", "prompt_timer_updated"):
+                                    GLib.idle_add(self._on_message, msg)
+                                else:
+                                    with self._queue_lock:
+                                        self._msg_queue.append(msg)
                             except json.JSONDecodeError:
                                 continue
                     except socket.timeout:
